@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 
 DAILY_VARS = [
     "temperature_2m_max",
@@ -171,6 +172,65 @@ def fetch_live_forecast(
     resp = requests.get(FORECAST_URL, params=params, timeout=20)
     resp.raise_for_status()
     return _parse_openmeteo_daily(resp.json())
+
+
+def fetch_elevation(lat: float, lon: float, default_elev: float = 300.0) -> float:
+    """Fetches terrain elevation (m ASL) for arbitrary coordinates via Open-Meteo Elevation API."""
+    try:
+        resp = requests.get(
+            ELEVATION_URL,
+            params={"latitude": round(lat, 4), "longitude": round(lon, 4)},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        elev_list = resp.json().get("elevation")
+        if elev_list and elev_list[0] is not None:
+            return float(elev_list[0])
+    except Exception as exc:
+        logger.warning("Elevation lookup failed for (%.4f, %.4f): %s", lat, lon, exc)
+    return float(default_elev)
+
+
+def fetch_weather_by_coords(
+    lat: float,
+    lon: float,
+    start_date: str = "2020-01-01",
+    end_date: str = DEFAULT_END_DATE,
+    use_cache: bool = True,
+) -> pd.DataFrame:
+    """Fetches daily ERA5 reanalysis from Open-Meteo for any arbitrary (lat, lon) coordinate."""
+    coord_key = f"custom_{lat:.3f}_{lon:.3f}".replace("-", "m")
+    cache_path = RAW_DATA_DIR / f"{coord_key}_era5_{start_date}_{end_date}.csv"
+    if use_cache and cache_path.exists():
+        df = pd.read_csv(cache_path, parse_dates=["date"])
+        if len(df) > 180:
+            return df
+
+    params = {
+        "latitude": round(lat, 4),
+        "longitude": round(lon, 4),
+        "start_date": start_date,
+        "end_date": end_date,
+        "daily": DAILY_VARS,
+        "timezone": "auto",
+    }
+    last_err: Optional[Exception] = None
+    for attempt in range(4):
+        try:
+            resp = requests.get(ARCHIVE_URL, params=params, timeout=45)
+            if resp.status_code == 429:
+                wait_s = 10 * (attempt + 1)
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            df = _parse_openmeteo_daily(resp.json())
+            df["reservoir_key"] = coord_key
+            df.to_csv(cache_path, index=False)
+            return df
+        except Exception as exc:
+            last_err = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Failed to fetch ERA5 data for ({lat:.4f}, {lon:.4f}): {last_err}")
 
 
 def fetch_all_reservoirs(

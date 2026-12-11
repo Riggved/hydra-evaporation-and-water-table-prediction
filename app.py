@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 import torch
 
@@ -23,12 +24,24 @@ from hydra.config import (
     PUNE_DAILY_DEMAND_LITERS,
     RESERVOIRS,
 )
-from hydra.data.ingestion import fetch_live_forecast
+from hydra.data.ingestion import fetch_elevation, fetch_live_forecast, fetch_weather_by_coords
 from hydra.models.pinn_model import HydraPINN
 from hydra.models.trainer import RAW_FEATURES, SEQ_LEN, prepare_coupled_features
 from hydra.physics.aquifer_coupling import run_coupled_hydrology_simulation
 from hydra.physics.bathymetry import ReservoirBathymetry
+from hydra.physics.suitability import (
+    GEOLOGY_PRESETS,
+    build_custom_profile,
+    evaluate_reservoir_suitability,
+)
 from hydra.physics.thermal_lake import simulate_thermal_lake_and_physics
+
+try:
+    import folium
+    from streamlit_folium import st_folium
+    HAS_FOLIUM = True
+except ImportError:
+    HAS_FOLIUM = False
 
 st.set_page_config(
     page_title="HYDRA-PINN v2.0 | Reservoir & Groundwater Digital Twin",
@@ -235,6 +248,7 @@ tabs = st.tabs([
     "🌍 6-Dam Cross-Climate",
     "📌 Real Drought & Flood Cases",
     "🧪 CMIP6 Climate & Stress Lab",
+    "🗺️ Custom Site & Suitability",
 ])
 
 # ==================== TAB 1: LIVE 7-DAY DIGITAL TWIN ====================
@@ -558,3 +572,201 @@ with tabs[7]:
     fig_st.update_yaxes(autorange="reversed", title="Depth Below Ground Level (m BGL)")
     fig_st.update_layout(title="Simulated Groundwater Table Drawdown Under Compound Climate + Pumping Stress", template="plotly_white", height=400)
     st.plotly_chart(fig_st, use_container_width=True)
+
+# ==================== TAB 9: CUSTOM SITE EXPLORER & RESERVOIR SUITABILITY ====================
+with tabs[8]:
+    st.subheader("🗺️ Any-Location Weather, Water Table & Reservoir Feasibility Explorer")
+    st.caption(
+        "Click anywhere on the map or enter coordinates to fetch real Open-Meteo ERA5 weather, "
+        "7-day live forecast, terrain elevation, and physics-simulated water-table & reservoir suitability."
+    )
+
+    if "custom_lat" not in st.session_state:
+        st.session_state["custom_lat"] = 19.0760
+    if "custom_lon" not in st.session_state:
+        st.session_state["custom_lon"] = 73.8777
+
+    map_col, ctrl_col = st.columns([1.45, 1.0])
+
+    with map_col:
+        if HAS_FOLIUM:
+            m = folium.Map(
+                location=[st.session_state["custom_lat"], st.session_state["custom_lon"]],
+                zoom_start=5,
+                tiles="OpenStreetMap",
+            )
+            for rk, rp in RESERVOIRS.items():
+                folium.CircleMarker(
+                    location=[rp.lat, rp.lon],
+                    radius=6,
+                    color="#0284c7",
+                    fill=True,
+                    fill_color="#0284c7",
+                    popup=f"{rp.name} ({rp.climate_zone})",
+                    tooltip=rp.name,
+                ).add_to(m)
+
+            folium.Marker(
+                location=[st.session_state["custom_lat"], st.session_state["custom_lon"]],
+                popup=f"Selected Site ({st.session_state['custom_lat']:.4f}, {st.session_state['custom_lon']:.4f})",
+                tooltip="Selected Custom Location",
+                icon=folium.Icon(color="red", icon="tint", prefix="fa"),
+            ).add_to(m)
+
+            map_data = st_folium(m, height=380, width=None, key="custom_site_map")
+            if map_data and map_data.get("last_clicked"):
+                clicked_lat = round(float(map_data["last_clicked"]["lat"]), 4)
+                clicked_lon = round(float(map_data["last_clicked"]["lng"]), 4)
+                if (
+                    abs(clicked_lat - st.session_state["custom_lat"]) > 1e-4
+                    or abs(clicked_lon - st.session_state["custom_lon"]) > 1e-4
+                ):
+                    st.session_state["custom_lat"] = clicked_lat
+                    st.session_state["custom_lon"] = clicked_lon
+                    st.rerun()
+        else:
+            st.info("Install `folium` and `streamlit-folium` to enable click-to-pick on the interactive map.")
+
+    with ctrl_col:
+        c_lat = st.number_input("Latitude (°N / -°S)", min_value=-60.0, max_value=75.0, value=float(st.session_state["custom_lat"]), step=0.05, format="%.4f")
+        c_lon = st.number_input("Longitude (°E / -°W)", min_value=-180.0, max_value=180.0, value=float(st.session_state["custom_lon"]), step=0.05, format="%.4f")
+        st.session_state["custom_lat"] = c_lat
+        st.session_state["custom_lon"] = c_lon
+
+        lookback_yrs = st.selectbox("ERA5 Historical Window:", [3, 5, 10], index=1, format_func=lambda y: f"Last {y} Years ({2025 - y + 1}–2025)")
+        geo_options = {g.label: k for k, g in GEOLOGY_PRESETS.items()}
+        geo_label = st.selectbox("Subsurface / Aquifer Geology:", list(geo_options.keys()), index=0)
+        geo_key = geo_options[geo_label]
+        st.caption(GEOLOGY_PRESETS[geo_key].description)
+
+        with st.expander("⚙️ Proposed Reservoir Design Parameters", expanded=False):
+            p_cap = st.slider("Target Gross Capacity (MCM):", 10.0, 2000.0, 120.0, step=10.0)
+            p_area = st.slider("Max Surface Area at FRL (km²):", 2.0, 250.0, 18.0, step=2.0)
+            p_catch = st.slider("Catchment Area (km²):", 50.0, 10000.0, 600.0, step=50.0)
+            p_height = st.slider("Dam Height (m):", 8.0, 120.0, 24.0, step=2.0)
+            p_demand = st.slider("Daily Release Demand (MCM/day):", 0.05, 10.0, 0.45, step=0.05)
+
+        analyze_clicked = st.button("🔍 Analyze Location & Suitability", type="primary", use_container_width=True)
+
+    if analyze_clicked or "custom_site_result" in st.session_state:
+        params_sig = (round(c_lat, 4), round(c_lon, 4), lookback_yrs, geo_key, p_cap, p_area, p_catch, p_height, p_demand)
+        if analyze_clicked or st.session_state.get("custom_site_sig") != params_sig:
+            start_yr = 2025 - lookback_yrs + 1
+            with st.spinner(f"Fetching Open-Meteo ERA5 weather & elevation for ({c_lat:.3f}°, {c_lon:.3f}°)..."):
+                try:
+                    elev_m = fetch_elevation(c_lat, c_lon)
+                    raw_weather = fetch_weather_by_coords(c_lat, c_lon, start_date=f"{start_yr}-01-01", end_date="2025-12-31")
+                    custom_prof = build_custom_profile(
+                        lat=c_lat,
+                        lon=c_lon,
+                        elevation_m=elev_m,
+                        capacity_mcm=p_cap,
+                        max_area_km2=p_area,
+                        catchment_area_km2=p_catch,
+                        dam_height_m=p_height,
+                        geology_key=geo_key,
+                        daily_demand_mcm=p_demand,
+                    )
+                    sim_df, suit = evaluate_reservoir_suitability(raw_weather, custom_prof)
+                    try:
+                        live_site_fc = fetch_live_forecast(c_lat, c_lon, days=7)
+                    except Exception:
+                        live_site_fc = None
+                    st.session_state["custom_site_result"] = (custom_prof, sim_df, suit, live_site_fc, elev_m)
+                    st.session_state["custom_site_sig"] = params_sig
+                except Exception as exc:
+                    st.error(f"Could not fetch weather data for ({c_lat:.4f}, {c_lon:.4f}): {exc}")
+
+        if "custom_site_result" in st.session_state:
+            custom_prof, sim_df, suit, live_site_fc, elev_m = st.session_state["custom_site_result"]
+
+            st.markdown(
+                f"""
+                <div style="padding:14px 18px; border-radius:10px; border-left:6px solid {suit['verdict_color']}; background:#f8fafc; margin:10px 0;">
+                    <div style="font-size:1.15rem; font-weight:700; color:#0f172a;">
+                        Reservoir Suitability Score: <span style="color:{suit['verdict_color']};">{suit['suitability_score']} / 100 — {suit['verdict']}</span>
+                    </div>
+                    <div style="font-size:0.9rem; color:#475569; margin-top:4px;">
+                        Location: {custom_prof.lat}°N, {custom_prof.lon}°E • Terrain Elevation: {elev_m:.1f} m ASL • Geology: {GEOLOGY_PRESETS[geo_key].label}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Annual Rainfall (ERA5)", f"{suit['annual_precip_mm']:,.0f} mm/yr", f"Mean T: {suit['mean_temp_c']} °C")
+            m2.metric("Open-Water Evap", f"{suit['mean_evap_mm_day']:.2f} mm/d", f"{suit['evap_loss_pct_cap']:.1f}% cap/yr")
+            m3.metric("Net P − E Balance", f"{suit['net_p_minus_e_mm']:+,.0f} mm/yr")
+            m4.metric("Storage Reliability", f"{suit['reliability_pct']:.1f}%", "Days > 20% fill")
+            m5.metric("Sim. Water Table", f"{suit['mean_gw_depth_bgl_m']:.2f} m BGL", f"{suit['min_gw_depth_bgl_m']:.1f}–{suit['max_gw_depth_bgl_m']:.1f} m")
+
+            for note in suit["notes"]:
+                st.info(note)
+
+            sc_col1, sc_col2 = st.columns([1, 1.8])
+            with sc_col1:
+                sub_df = pd.DataFrame({
+                    "Criterion": list(suit["subscores"].keys()),
+                    "Score": list(suit["subscores"].values()),
+                })
+                fig_sub = px.bar(
+                    sub_df,
+                    x="Score",
+                    y="Criterion",
+                    orientation="h",
+                    range_x=[0, 100],
+                    color="Score",
+                    color_continuous_scale="RdYlGn",
+                    title="Suitability Sub-Scores (0–100)",
+                    text_auto=".1f",
+                )
+                fig_sub.update_layout(template="plotly_white", height=320, showlegend=False)
+                st.plotly_chart(fig_sub, use_container_width=True)
+
+            with sc_col2:
+                fig_site = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_site.add_trace(
+                    go.Scatter(x=sim_df["date"], y=sim_df["storage_pct"], name="Simulated Storage (%)", line=dict(color="#0284c7", width=2)),
+                    secondary_y=False,
+                )
+                fig_site.add_trace(
+                    go.Scatter(x=sim_df["date"], y=sim_df["gw_depth_bgl_m"], name="Simulated Water Table (m BGL)", line=dict(color="#7c3aed", width=1.8)),
+                    secondary_y=True,
+                )
+                fig_site.update_yaxes(title_text="Reservoir Storage (%)", range=[0, 105], secondary_y=False)
+                fig_site.update_yaxes(title_text="Water Table Depth (m BGL)", autorange="reversed", secondary_y=True)
+                fig_site.update_layout(title="Simulated Reservoir Storage & Riparian Water Table Trajectory", template="plotly_white", height=320, legend=dict(orientation="h", y=1.15))
+                st.plotly_chart(fig_site, use_container_width=True)
+
+            # Monthly Climate & Evaporation Profile + 7-Day Live Forecast
+            w_col1, w_col2 = st.columns(2)
+            with w_col1:
+                monthly = sim_df.groupby("month", as_index=False).agg(
+                    precip_mm=("precip_mm", "sum"),
+                    evap_mm=("evap_lake_mm", "sum"),
+                    temp_mean_c=("temp_mean_c", "mean"),
+                )
+                yrs = max(len(sim_df) / 365.25, 0.5)
+                monthly["precip_mm"] = (monthly["precip_mm"] / yrs).round(1)
+                monthly["evap_mm"] = (monthly["evap_mm"] / yrs).round(1)
+                fig_m = go.Figure()
+                fig_m.add_trace(go.Bar(x=monthly["month"], y=monthly["precip_mm"], name="Monthly Rainfall (mm)", marker_color="#0ea5e9"))
+                fig_m.add_trace(go.Bar(x=monthly["month"], y=monthly["evap_mm"], name="Monthly Lake Evap (mm)", marker_color="#f97316"))
+                fig_m.update_layout(barmode="group", title="Mean Monthly Rainfall vs. Lake Evaporation (ERA5 + Thermal Model)", xaxis_title="Month", yaxis_title="mm / month", template="plotly_white", height=340)
+                st.plotly_chart(fig_m, use_container_width=True)
+
+            with w_col2:
+                if live_site_fc is not None and not live_site_fc.empty:
+                    st.markdown("**🌦️ Live 7-Day Open-Meteo Weather Forecast at Selected Site**")
+                    fc_view = live_site_fc[["date", "temp_mean_c", "humidity_pct", "wind_10m_ms", "precip_mm", "era5_et0_mm"]].copy()
+                    fc_view["date"] = fc_view["date"].dt.strftime("%Y-%m-%d")
+                    fc_view.columns = ["Date", "Temp (°C)", "RH (%)", "Wind (m/s)", "Rain (mm)", "Ref ET0 (mm/d)"]
+                    st.dataframe(fc_view.round(2), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("Live 7-day forecast unavailable for this location.")
+
+            st.caption(
+                "Note: Weather, ET0, and terrain elevation are real Open-Meteo ERA5/DEM data for the selected coordinates. "
+                "Water-table depth and reservoir storage are physics-simulated using your chosen dam & geology parameters."
+            )
